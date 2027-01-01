@@ -1,0 +1,76 @@
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright';
+import { finalizeEvent, generateSecretKey, getPublicKey } from 'nostr-tools';
+import { getToken } from 'nostr-tools/nip98';
+import fs from 'node:fs/promises';
+
+const origin = 'http://127.0.0.1:5174';
+const a = generateSecretKey(), b = generateSecretKey(), c = generateSecretKey();
+const aKey = getPublicKey(a), bKey = getPublicKey(b), cKey = getPublicKey(c);
+const signed = async (key, path, method, body) => {
+	const url = origin + path;
+	const token = await getToken(url, method, event => Promise.resolve(finalizeEvent(event,key)), true, body);
+	return fetch(url, {method, headers:{Authorization:token,'Content-Type':'application/json'},body:JSON.stringify(body)});
+};
+const work = (name,title) => ({name,title,url:'https://example.com/'+encodeURIComponent(title),category:'image',description:'テスト用の作品リンクです。',consent:true});
+assert.equal((await fetch(origin+'/api/works',{method:'POST',body:'{}'})).status,401);
+const first = await signed(a,'/api/works','POST',work('青葉','春のイラスト'));
+assert.equal(first.status,201,await first.clone().text()); const {id}=await first.json();
+assert.equal((await signed(a,'/api/works','POST',work('青葉','春のイラスト'))).status,409);
+assert.equal((await signed(b,'/api/works','POST',work('白雪','猫のイラスト'))).status,201);
+assert.equal((await signed(c,'/api/works','POST',work('夕凪','山のイラスト'))).status,201);
+assert.equal((await signed(b,'/api/works/'+id,'DELETE',{version:1})).status,409);
+const edited = await signed(a,'/api/works/'+id,'PUT',{...work('青葉','春のイラスト'),description:'色や構図の加工も歓迎です。',version:1});
+assert.equal(edited.status,200,await edited.clone().text());
+const matched = await fetch(origin+'/api/creators',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify([bKey,bKey])});
+assert.equal(matched.status,200); assert.deepEqual((await matched.json()).map(x=>x.pubkey),[bKey]);
+assert.equal((await signed(b,'/api/works/'+id+'/report','POST',{reason:'テスト通報'})).status,201);
+assert.equal((await signed(b,'/api/works/'+id+'/report','POST',{reason:'テスト通報'})).status,409);
+console.log('Signed mutations, reports and follow filtering passed.');
+if (!process.env.API_ONLY) {
+const browser = await chromium.launch(process.env.CHROMIUM_PATH ? {executablePath:process.env.CHROMIUM_PATH} : {});
+const page=await browser.newPage({viewport:{width:1280,height:900}});
+await page.route('**/*',route=>route.request().url().startsWith(origin)?route.continue():route.abort());
+await page.exposeFunction('testPubkey',()=>aKey);
+await page.exposeFunction('testSign',event=>finalizeEvent(event,a));
+await page.addInitScript(()=>{window.nostr={getPublicKey:()=>window.testPubkey(),signEvent:event=>window.testSign(event)}});
+let reqs=0;
+const lists = {[aKey]:[bKey],[bKey]:[cKey]};
+await page.routeWebSocket('ws://127.0.0.1:9999/', ws=>{
+	ws.onMessage(msg=>{
+		const [type,id,filter]=JSON.parse(msg);
+		if(type!=='REQ') return;
+		reqs++;
+		assert.deepEqual(filter.kinds,[3]);
+		const key=filter.authors[0];
+		const event=finalizeEvent({kind:3,tags:(lists[key]??[]).map(k=>['p',k]),content:'',created_at:Math.floor(Date.now()/1000)},key===aKey?a:b);
+		ws.send(JSON.stringify(['EVENT',id,event]));
+		ws.send(JSON.stringify(['EOSE',id]));
+	});
+});
+await page.goto(origin);
+await page.getByRole('button',{name:'Nostrログイン'}).click();
+await page.getByRole('button',{name:'見る',exact:true}).click();
+const following=page.locator('.following');
+await following.getByText('白雪',{exact:true}).waitFor();
+assert.equal(await following.getByText('夕凪',{exact:true}).count(),0);
+await following.getByRole('button',{name:'閉じる'}).click();
+await following.getByRole('button',{name:'見る'}).click();
+assert.equal(reqs,1);
+await fs.mkdir('screenshots',{recursive:true});
+await page.screenshot({path:'screenshots/home-desktop.png',fullPage:true});
+await following.getByText('白雪',{exact:true}).click();
+await page.getByRole('heading',{name:'白雪',exact:true}).waitFor();
+await page.getByRole('button',{name:'見る',exact:true}).click();
+await following.getByText('夕凪',{exact:true}).waitFor();
+await page.screenshot({path:'screenshots/profile-desktop.png',fullPage:true});
+await page.setViewportSize({width:390,height:844});
+await page.screenshot({path:'screenshots/profile-mobile.png',fullPage:true});
+await browser.close();
+console.log('Local browser checks passed.');
+}
+const withdrawn=await signed(a,'/api/works/'+id,'DELETE',{version:2});
+assert.equal(withdrawn.status,200,await withdrawn.clone().text());
+const after=await fetch(origin+'/api/creators',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify([aKey])});
+assert.deepEqual(await after.json(),[]);
+console.log('Withdrawal and removal from follow results passed.');
